@@ -28,7 +28,7 @@ describe("postgres tools", () => {
   it("pg_query runs the SQL against the live client and returns rows as JSON", async () => {
     const query = async () => ({ rows: [{ id: 1 }] });
     const server = new FakeServer();
-    registerPostgresTools(server as never, makeFakeRegistry(true, { ok: true, client: { query } }) as never);
+    registerPostgresTools(server as never, makeFakeRegistry(false, { ok: true, client: { query } }) as never);
 
     const result = await server.tools.pg_query.execute({ sql: "SELECT 1" } as never);
     expect(JSON.parse(result)).toEqual([{ id: 1 }]);
@@ -41,9 +41,67 @@ describe("postgres tools", () => {
       return { rows: [{ id: 1 }] };
     };
     const server = new FakeServer();
-    registerPostgresTools(server as never, makeFakeRegistry(true, { ok: true, client: { query } }) as never);
+    registerPostgresTools(server as never, makeFakeRegistry(false, { ok: true, client: { query } }) as never);
 
     await server.tools.pg_query.execute({ sql: "SELECT 1; DROP TABLE users;--" } as never);
+  });
+
+  function readOnlyPgSetup(failOn?: (sql: string) => boolean) {
+    const executed: { sql: string; params?: unknown[] }[] = [];
+    const client = {
+      query: async (sql: string, params?: unknown[]) => {
+        executed.push({ sql, params });
+        if (failOn?.(sql)) throw new Error(`failed: ${sql}`);
+        return { rows: [{ id: 1 }] };
+      },
+      release: (() => {}) as (destroy?: boolean) => void,
+    };
+    const releases: unknown[] = [];
+    client.release = (destroy?: boolean) => void releases.push(destroy);
+    const pool = { connect: async () => client, query: async () => { throw new Error("pool.query must not be used"); } };
+    const server = new FakeServer();
+    registerPostgresTools(server as never, makeFakeRegistry(true, { ok: true, client: pool }) as never);
+    return { server, executed, releases };
+  }
+
+  it("pg_query on a readOnly connection runs inside a rolled-back READ ONLY transaction", async () => {
+    const { server, executed, releases } = readOnlyPgSetup();
+    const result = await server.tools.pg_query.execute({ sql: "SELECT set_config('x', 'y', false)" } as never);
+    expect(JSON.parse(result)).toEqual([{ id: 1 }]);
+    expect(executed.map((e) => e.sql)).toEqual([
+      "BEGIN READ ONLY",
+      "SELECT set_config('x', 'y', false)",
+      "ROLLBACK",
+      "RESET default_transaction_read_only",
+    ]);
+    expect(executed[1].params).toEqual([]);
+    expect(releases).toEqual([false]);
+  });
+
+  it("pg_query on a readOnly connection still rolls back when the statement fails", async () => {
+    const { server, executed, releases } = readOnlyPgSetup((sql) => sql.startsWith("WITH"));
+    await expect(
+      server.tools.pg_query.execute({ sql: "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d" } as never),
+    ).rejects.toThrow();
+    expect(executed.map((e) => e.sql)).toContain("ROLLBACK");
+    expect(releases).toEqual([false]);
+  });
+
+  it.each([
+    "SET default_transaction_read_only = off",
+    "SELECT pg_terminate_backend(42)",
+    "SELECT dblink_exec('dbname=app', 'DELETE FROM t')",
+    "COPY (SELECT 1) TO '/tmp/x'",
+  ])("pg_query on a readOnly connection refuses %s without touching the database", async (sql) => {
+    const { server, executed } = readOnlyPgSetup();
+    await expect(server.tools.pg_query.execute({ sql } as never)).rejects.toThrow(UserError);
+    expect(executed).toEqual([]);
+  });
+
+  it("pg_query on a readOnly connection destroys the client when clean-up fails", async () => {
+    const { server, releases } = readOnlyPgSetup((sql) => sql === "ROLLBACK");
+    await server.tools.pg_query.execute({ sql: "SELECT 1" } as never);
+    expect(releases).toEqual([true]);
   });
 
   it("pg_query throws UserError with the connection status when the connection is unavailable", async () => {
@@ -149,17 +207,48 @@ describe("postgres tools", () => {
     expect(JSON.parse(result)).toEqual([{ constraint_name: "pk_my_table", constraint_type: "p", constraint_definition: "PRIMARY KEY" }]);
   });
 
-  it("pg_explain_query runs EXPLAIN and returns rows", async () => {
-    const query = async (sql: string, params: unknown[]) => {
-      expect(sql).toBe("EXPLAIN SELECT 1");
-      expect(params).toEqual([]);
-      return { rows: [{ "QUERY PLAN": "Result  (cost=0.00..0.01 rows=1 width=4)" }] };
+  it.each([true, false])("pg_explain_query runs EXPLAIN in a read-only transaction (readOnly=%s)", async (readOnly) => {
+    const executed: string[] = [];
+    const client = {
+      query: async (sql: string, params?: unknown[]) => {
+        executed.push(sql);
+        if (sql === "EXPLAIN SELECT 1") {
+          expect(params).toEqual([]);
+          return { rows: [{ "QUERY PLAN": "Result  (cost=0.00..0.01 rows=1 width=4)" }] };
+        }
+        return { rows: [] };
+      },
+      release: () => {},
     };
     const server = new FakeServer();
-    registerPostgresTools(server as never, makeFakeRegistry(true, { ok: true, client: { query } }) as never);
+    registerPostgresTools(server as never, makeFakeRegistry(readOnly, { ok: true, client: { connect: async () => client } }) as never);
 
     const result = await server.tools.pg_explain_query.execute({ sql: "SELECT 1" } as never);
     expect(JSON.parse(result)).toEqual([{ "QUERY PLAN": "Result  (cost=0.00..0.01 rows=1 width=4)" }]);
+    expect(executed).toEqual(["BEGIN READ ONLY", "EXPLAIN SELECT 1", "ROLLBACK", "RESET default_transaction_read_only"]);
+  });
+
+  it.each(["ANALYZE DELETE FROM users", "(ANALYZE, BUFFERS) DELETE FROM users"])(
+    "pg_explain_query refuses %s even on a writable connection",
+    async (sql) => {
+      let touched = false;
+      const pool = { connect: async () => { touched = true; throw new Error("must not connect"); } };
+      const server = new FakeServer();
+      registerPostgresTools(server as never, makeFakeRegistry(false, { ok: true, client: pool }) as never);
+      await expect(server.tools.pg_explain_query.execute({ sql } as never)).rejects.toThrow(/EXPLAIN ANALYZE/);
+      expect(touched).toBe(false);
+    },
+  );
+
+  it("pg_explain_hypothetical_index refuses EXPLAIN ANALYZE before creating any index", async () => {
+    let touched = false;
+    const pool = { connect: async () => { touched = true; throw new Error("must not connect"); } };
+    const server = new FakeServer();
+    registerPostgresTools(server as never, makeFakeRegistry(false, { ok: true, client: pool }) as never);
+    await expect(
+      server.tools.pg_explain_hypothetical_index.execute({ sql: "ANALYZE DELETE FROM users", indexes: [] } as never),
+    ).rejects.toThrow(/EXPLAIN ANALYZE/);
+    expect(touched).toBe(false);
   });
 
   it("pg_active_queries returns running queries", async () => {

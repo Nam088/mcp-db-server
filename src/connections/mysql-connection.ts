@@ -27,16 +27,30 @@ export class MySqlConnection extends BaseConnection<Pool> {
     }
     const mysql = mysqlModule.default ?? mysqlModule;
 
-    const pool = mysql.createPool(this.connectionString);
+    const pool = mysql.createPool(
+      this.readOnly ? withoutMultipleStatements(this.connectionString) : this.connectionString,
+    );
+    if (this.readOnly) {
+      // SET SESSION only affects the one physical connection it runs on, so apply it to
+      // every connection the pool opens, not just the first. The command is queued on the
+      // new connection before the pool hands it to its first caller.
+      pool.on("connection", (core) => {
+        (core as unknown as { query(sql: string, cb: (err: Error | null) => void): void }).query(
+          "SET SESSION TRANSACTION READ ONLY",
+          () => {
+            // Failures are handled where it matters: the free-form read tools re-assert
+            // the mode on their own checked-out connection and refuse to run without it.
+          },
+        );
+      });
+    }
     const conn = await pool.getConnection();
     try {
       await conn.ping();
       if (this.readOnly) {
-        try {
-          await conn.query("SET SESSION TRANSACTION READ ONLY");
-        } catch {
-          // Ignore if server version doesn't support session transaction read only
-        }
+        // Fail closed: a read-only connection whose server rejects read-only sessions
+        // must not come up as if it were protected.
+        await conn.query("SET SESSION TRANSACTION READ ONLY");
       }
     } finally {
       conn.release();
@@ -56,4 +70,24 @@ export class MySqlConnection extends BaseConnection<Pool> {
   protected async closeClient(pool: Pool): Promise<void> {
     await pool.end();
   }
+}
+
+/**
+ * Removes multipleStatements from a read-only connection string. With it on, one
+ * read-tool call such as "SET SESSION TRANSACTION READ WRITE; COMMIT; DELETE ..."
+ * could switch the session back to read-write and write in the same round trip.
+ * (mysql2 lets the URI value win over an explicit `multipleStatements: false` option,
+ * so the parameter has to be removed from the URI itself.)
+ */
+export function withoutMultipleStatements(connectionString: string): string {
+  let url: URL;
+  try {
+    url = new URL(connectionString);
+  } catch {
+    return connectionString;
+  }
+  for (const key of [...url.searchParams.keys()]) {
+    if (key.toLowerCase() === "multiplestatements") url.searchParams.delete(key);
+  }
+  return url.toString();
 }

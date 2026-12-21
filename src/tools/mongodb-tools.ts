@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { FastMCP } from "fastmcp";
 import type { ConnectionRegistry } from "../connections/registry.js";
+import { UserError } from "fastmcp";
 import { resolveConnection, requireWritable, throwUnavailable } from "./connection-helpers.js";
 
 const connectionIdParam = z
@@ -25,6 +26,32 @@ function parseJsonArray(input: string): unknown[] {
   } catch (err) {
     throw new Error(`Invalid JSON array provided: ${input} (${(err as Error).message})`);
   }
+}
+
+/** Aggregation stages that write to a collection. */
+const WRITE_STAGES = new Set(["$out", "$merge"]);
+
+/**
+ * Returns the first write stage ($out / $merge) found anywhere in a pipeline, or null.
+ * MongoDB only accepts these as the last top-level stage, but the scan is recursive so
+ * that nesting (for example inside $facet or $unionWith) cannot hide one either.
+ */
+export function findWriteStage(value: unknown): string | null {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findWriteStage(item);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (value !== null && typeof value === "object") {
+    for (const [key, child] of Object.entries(value)) {
+      if (WRITE_STAGES.has(key)) return key;
+      const found = findWriteStage(child);
+      if (found) return found;
+    }
+  }
+  return null;
 }
 
 export function registerMongoDbTools(server: FastMCP, registry: ConnectionRegistry): void {
@@ -122,7 +149,8 @@ export function registerMongoDbTools(server: FastMCP, registry: ConnectionRegist
 
   server.addTool({
     name: "mongo_aggregate",
-    description: "Run an aggregation pipeline on a MongoDB collection.",
+    description:
+      "Run an aggregation pipeline on a MongoDB collection. Pipelines with a $out or $merge stage write data and are blocked when readOnly mode is enabled.",
     parameters: z.object({
       collection: z.string(),
       pipeline: z.string().describe("JSON string representing an array of pipeline stages."),
@@ -131,13 +159,21 @@ export function registerMongoDbTools(server: FastMCP, registry: ConnectionRegist
     }),
     execute: async ({ collection, pipeline, database, connectionId }) => {
       const conn = resolveConnection(registry, "mongodb", connectionId);
+      // Parse and inspect before touching the connection: $out and $merge turn this
+      // read tool into a write (including into other databases via $merge.into.db).
+      const pipelineArray = parseJsonArray(pipeline) as Document[];
+      const writeStage = findWriteStage(pipelineArray);
+      if (writeStage && conn.readOnly) {
+        throw new UserError(
+          `Connection "${conn.id}" is in READ_ONLY mode; aggregation stage ${writeStage} writes data and is blocked.`,
+        );
+      }
       const result = await conn.getClient();
       if (!result.ok) throwUnavailable(result.status);
       const dbName = database ?? conn.defaultDatabase;
       const db = result.client.db(dbName);
       const coll = db.collection(collection);
 
-      const pipelineArray = parseJsonArray(pipeline) as Document[];
       const docs = await coll.aggregate(pipelineArray as any).toArray();
       return JSON.stringify(docs);
     },

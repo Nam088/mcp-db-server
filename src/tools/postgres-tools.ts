@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { FastMCP } from "fastmcp";
 import type { ConnectionRegistry } from "../connections/registry.js";
 import { resolveConnection, requireWritable, throwUnavailable } from "./connection-helpers.js";
+import { assertExplainDoesNotExecute, assertReadOnlyStatement } from "./sql-guards.js";
 
 const connectionIdParam = z
   .string()
@@ -14,6 +15,54 @@ const schemaParam = z
   .string()
   .optional()
   .describe("Schema to filter by. Defaults to the connection's defaultSchema (or 'public').");
+
+interface PgPoolClient {
+  query(sql: string, params?: unknown[]): Promise<{ rows: unknown[] }>;
+  release(destroy?: boolean | Error): void;
+}
+
+/**
+ * Runs one statement inside an explicit READ ONLY transaction that is always rolled
+ * back.
+ *
+ * On a read-only connection the pool already starts every session with
+ * default_transaction_read_only=on, but that is only a session default: a read tool
+ * could run `SET default_transaction_read_only = off` (or set_config(...)) and leave the
+ * pooled session writable for the next call. Inside this transaction such a SET is
+ * undone by the ROLLBACK, and the setting is then RESET to its session-start value. If
+ * the clean-up fails the client is destroyed instead of being returned to the pool in an
+ * unknown state. The explain tools use it on every connection, so EXPLAIN can never
+ * execute a write.
+ */
+async function queryInReadOnlyTransaction(
+  pool: { connect(): Promise<PgPoolClient> },
+  sql: string,
+): Promise<unknown[]> {
+  const client = await pool.connect();
+  let cleanupFailed = false;
+  try {
+    try {
+      await client.query("BEGIN READ ONLY");
+    } catch (err) {
+      // Session state unknown: do not hand this client back to the pool.
+      cleanupFailed = true;
+      throw err;
+    }
+    try {
+      const { rows } = await client.query(sql, []);
+      return rows;
+    } finally {
+      try {
+        await client.query("ROLLBACK");
+        await client.query("RESET default_transaction_read_only");
+      } catch {
+        cleanupFailed = true;
+      }
+    }
+  } finally {
+    client.release(cleanupFailed);
+  }
+}
 
 export function registerPostgresTools(server: FastMCP, registry: ConnectionRegistry): void {
   server.addTool({
@@ -32,6 +81,11 @@ export function registerPostgresTools(server: FastMCP, registry: ConnectionRegis
       // rejects a query string containing more than one ;-separated statement. That
       // stops a "SELECT ...; DROP TABLE ..." payload from riding along on a tool that's
       // documented as read-only.
+      if (conn.readOnly) {
+        assertReadOnlyStatement(sql, "postgres", conn.id);
+        const rows = await queryInReadOnlyTransaction(result.client, sql);
+        return JSON.stringify(rows);
+      }
       const { rows } = await result.client.query(sql, []);
       return JSON.stringify(rows);
     },
@@ -238,7 +292,10 @@ export function registerPostgresTools(server: FastMCP, registry: ConnectionRegis
       const conn = resolveConnection(registry, "postgres", connectionId);
       const result = await conn.getClient();
       if (!result.ok) throwUnavailable(result.status);
-      const { rows } = await result.client.query(`EXPLAIN ${sql}`, []);
+      // EXPLAIN ANALYZE runs the statement, so "ANALYZE DELETE ..." would turn this read
+      // tool into a write. Refuse it, and run inside a read-only transaction as a backstop.
+      assertExplainDoesNotExecute(sql);
+      const rows = await queryInReadOnlyTransaction(result.client, `EXPLAIN ${sql}`);
       return JSON.stringify(rows);
     },
   });
@@ -511,6 +568,9 @@ export function registerPostgresTools(server: FastMCP, registry: ConnectionRegis
       connectionId: connectionIdParam,
     }),
     execute: async ({ sql, indexes, connectionId }) => {
+      const cleanSql = sql.replace(/^\s*explain\s+(analyze\s+)?/i, "");
+      // Only plain EXPLAIN is safe: EXPLAIN ANALYZE would execute the statement.
+      assertExplainDoesNotExecute(cleanSql);
       const conn = resolveConnection(registry, "postgres", connectionId);
       const result = await conn.getClient();
       if (!result.ok) throwUnavailable(result.status);
@@ -530,7 +590,6 @@ export function registerPostgresTools(server: FastMCP, registry: ConnectionRegis
             createdIndexes.push(res.rows[0]);
           }
         }
-        const cleanSql = sql.replace(/^\s*explain\s+(analyze\s+)?/i, "");
         const explainRes = await client.query(`EXPLAIN ${cleanSql}`, []);
         await client.query("SELECT * FROM hypopg_reset()");
         return JSON.stringify({

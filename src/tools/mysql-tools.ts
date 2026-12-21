@@ -2,11 +2,45 @@ import { z } from "zod";
 import type { FastMCP } from "fastmcp";
 import type { ConnectionRegistry } from "../connections/registry.js";
 import { resolveConnection, requireWritable, throwUnavailable } from "./connection-helpers.js";
+import { assertReadOnlyStatement } from "./sql-guards.js";
 
 const connectionIdParam = z
   .string()
   .optional()
   .describe("Id of the mysql connection to use. Optional when only one mysql connection is configured.");
+
+interface MySqlPoolConnection {
+  query(sql: string): Promise<[unknown, unknown]>;
+  release(): void;
+  destroy(): void;
+}
+
+/**
+ * Runs one free-form statement on a read-only connection.
+ *
+ * MySQL's read-only mode is a per-session setting, and the free-form read tools accept
+ * arbitrary SQL, so a call could run `SET SESSION TRANSACTION READ WRITE` and leave the
+ * pooled session writable for the next call. Re-assert the mode on the checked-out
+ * connection before the statement (refusing to run if that fails) and again after it;
+ * if the reset fails, destroy the connection instead of returning it to the pool.
+ */
+async function queryReadOnly(pool: { getConnection(): Promise<MySqlPoolConnection> }, sql: string): Promise<unknown> {
+  const c = await pool.getConnection();
+  let healthy = false;
+  try {
+    await c.query("SET SESSION TRANSACTION READ ONLY");
+    try {
+      const [rows] = await c.query(sql);
+      return rows;
+    } finally {
+      await c.query("SET SESSION TRANSACTION READ ONLY");
+      healthy = true;
+    }
+  } finally {
+    if (healthy) c.release();
+    else c.destroy();
+  }
+}
 
 export function registerMySqlTools(server: FastMCP, registry: ConnectionRegistry): void {
   server.addTool({
@@ -20,6 +54,10 @@ export function registerMySqlTools(server: FastMCP, registry: ConnectionRegistry
       const conn = resolveConnection(registry, "mysql", connectionId);
       const result = await conn.getClient();
       if (!result.ok) throwUnavailable(result.status);
+      if (conn.readOnly) {
+        assertReadOnlyStatement(sql, "mysql", conn.id);
+        return JSON.stringify(await queryReadOnly(result.client as never, sql));
+      }
       const [rows] = await result.client.query(sql);
       return JSON.stringify(rows);
     },
@@ -314,6 +352,11 @@ export function registerMySqlTools(server: FastMCP, registry: ConnectionRegistry
       const conn = resolveConnection(registry, "mysql", connectionId);
       const result = await conn.getClient();
       if (!result.ok) throwUnavailable(result.status);
+      if (conn.readOnly) {
+        // EXPLAIN ANALYZE runs the SELECT, so the same function checks apply.
+        assertReadOnlyStatement(`EXPLAIN ${sql}`, "mysql", conn.id);
+        return JSON.stringify(await queryReadOnly(result.client as never, `EXPLAIN ${sql}`));
+      }
       const [rows] = await result.client.query(`EXPLAIN ${sql}`);
       return JSON.stringify(rows);
     },

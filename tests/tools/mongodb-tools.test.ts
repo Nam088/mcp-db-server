@@ -64,4 +64,46 @@ describe("mongodb tools", () => {
       fakeServer.tools.mongo_insert_one.execute({ collection: "users", document: '{"name":"Alice"}' }),
     ).rejects.toThrow("READ_ONLY mode");
   });
+
+  describe("mongo_aggregate write stages", () => {
+    function setup(readOnly: boolean) {
+      const fakeServer = new FakeServer();
+      const toArray = vi.fn().mockResolvedValue([]);
+      const aggregate = vi.fn().mockReturnValue({ toArray });
+      const db = vi.fn().mockReturnValue({ collection: vi.fn().mockReturnValue({ aggregate }) });
+      const mockConn = {
+        id: "mongo1",
+        type: "mongodb",
+        readOnly,
+        defaultDatabase: "testdb",
+        getClient: async () => ({ ok: true, client: { db } }),
+      };
+      const fakeRegistry = { get: () => mockConn, findOneByType: () => mockConn, countByType: () => 1 };
+      registerMongoDbTools(fakeServer as never, fakeRegistry as never);
+      return { tool: fakeServer.tools.mongo_aggregate, aggregate };
+    }
+
+    it.each([
+      ['[{"$match":{}},{"$out":"pwned"}]', "$out"],
+      ['[{"$addFields":{"tampered":true}},{"$merge":{"into":"src","whenMatched":"replace","whenNotMatched":"insert"}}]', "$merge"],
+      ['[{"$match":{}},{"$merge":{"into":{"db":"other_db","coll":"landing"}}}]', "$merge"],
+      ['[{"$facet":{"x":[{"$out":"nested"}]}}]', "$out"],
+    ])("refuses %s on a readOnly connection without running it", async (pipeline, stage) => {
+      const { tool, aggregate } = setup(true);
+      await expect(tool.execute({ collection: "src", pipeline })).rejects.toThrow(`stage ${stage} writes data`);
+      expect(aggregate).not.toHaveBeenCalled();
+    });
+
+    it("still runs read-only pipelines on a readOnly connection", async () => {
+      const { tool, aggregate } = setup(true);
+      await tool.execute({ collection: "src", pipeline: '[{"$match":{}},{"$lookup":{"from":"b","localField":"a","foreignField":"a","as":"j"}}]' });
+      expect(aggregate).toHaveBeenCalledTimes(1);
+    });
+
+    it("allows $out when the connection is writable", async () => {
+      const { tool, aggregate } = setup(false);
+      await tool.execute({ collection: "src", pipeline: '[{"$out":"copy"}]' });
+      expect(aggregate).toHaveBeenCalledTimes(1);
+    });
+  });
 });
