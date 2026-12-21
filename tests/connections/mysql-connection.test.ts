@@ -3,6 +3,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const pingMock = vi.fn();
 const queryMock = vi.fn();
 const releaseMock = vi.fn();
+const poolOnMock = vi.fn();
+const createPoolMock = vi.fn();
 const getConnectionMock = vi.fn().mockImplementation(() => ({
   ping: pingMock,
   query: queryMock,
@@ -12,7 +14,8 @@ const getConnectionMock = vi.fn().mockImplementation(() => ({
 vi.mock("mysql2/promise", () => {
   return {
     default: {
-      createPool: vi.fn().mockImplementation(() => ({
+      createPool: createPoolMock.mockImplementation(() => ({
+        on: poolOnMock,
         getConnection: getConnectionMock,
         end: vi.fn().mockResolvedValue(undefined),
       })),
@@ -38,6 +41,48 @@ describe("MySqlConnection", () => {
     queryMock.mockReset();
     releaseMock.mockReset();
     getConnectionMock.mockClear();
+    poolOnMock.mockClear();
+    createPoolMock.mockClear();
+  });
+
+  it("read-only: sets READ ONLY on every new pooled connection and strips multipleStatements", async () => {
+    pingMock.mockResolvedValue(undefined);
+    queryMock.mockResolvedValue([]);
+
+    const conn = new MySqlConnection({
+      id: "ro",
+      connectionString: "mysql://localhost:3306/db?multipleStatements=true",
+      readOnly: true,
+      sleep: fastSleep,
+    });
+    conn.start();
+    await waitUntil(() => conn.state === "connected");
+
+    expect(createPoolMock.mock.calls[0][0]).not.toMatch(/multipleStatements/i);
+    const hook = poolOnMock.mock.calls.find(([event]) => event === "connection")?.[1];
+    expect(hook).toBeTypeOf("function");
+    const coreQuery = vi.fn();
+    hook({ query: coreQuery });
+    expect(coreQuery.mock.calls[0][0]).toBe("SET SESSION TRANSACTION READ ONLY");
+    expect(queryMock).toHaveBeenCalledWith("SET SESSION TRANSACTION READ ONLY");
+    await conn.stop();
+  });
+
+  it("read-only: fails to connect when the server refuses a read-only session", async () => {
+    pingMock.mockResolvedValue(undefined);
+    queryMock.mockRejectedValue(new Error("unsupported"));
+
+    const conn = new MySqlConnection({
+      id: "ro2",
+      connectionString: "mysql://localhost:3306/db",
+      readOnly: true,
+      maxRetries: 0,
+      sleep: fastSleep,
+    });
+    conn.start();
+    await waitUntil(() => conn.state === "failed");
+    expect(conn.state).toBe("failed");
+    await conn.stop();
   });
 
   it("connects successfully when ping resolves", async () => {

@@ -7,7 +7,7 @@
 
 **mcp-server-db** is a universal, production-grade Model Context Protocol (MCP) server that empowers AI assistants to interact with **Postgres, Redis, Elasticsearch, MySQL, MongoDB, and LDAP** through a unified suite of **113+ high-performance tools**.
 
-Built with resilience in mind, it features background lazy connection management, exponential backoff retries, circuit breaker patterns, strict read-only security enforcement, and on-demand dynamic driver loading.
+Built with resilience in mind, it features background lazy connection management, exponential backoff retries, circuit breaker patterns, per-connection read-only enforcement, and on-demand dynamic driver loading.
 
 ---
 
@@ -15,7 +15,7 @@ Built with resilience in mind, it features background lazy connection management
 
 - **Multi-Database Support**: Connect to Postgres, Redis, Elasticsearch (v7, v8 & v9), MySQL, MongoDB, and LDAP directories simultaneously.
 - **On-Demand Light Drivers**: Zero bloat. Drivers (`pg`, `ioredis`, `mongodb`, `mysql2`, `@elastic/elasticsearch`, `ldapts`) are dynamically loaded only when a connection to that database engine is initialized.
-- **Ironclad Safety**: Independent per-connection read-only mode with session-level enforcement for relational databases and query result truncation guards to prevent LLM context overflows.
+- **Read-Only Mode**: Independent per-connection read-only mode, enforced by the tools and, for relational databases, by read-only transactions. See [Read-Only Mode](#read-only-mode) for what it does and does not cover.
 - **Fault-Tolerant Architecture**: Server starts instantly regardless of database availability. Dead or unreachable databases fail gracefully without crashing the MCP process or blocking other connections.
 - **Multi-Connection Routing**: Query multiple environments (e.g., production read-only replica + local scratch cache) in parallel within the same session.
 
@@ -126,7 +126,7 @@ LDAP_READ_ONLY=true
 
 ### Postgres Tools (30)
 
-- `pg_query`: Execute read-only SELECT queries (enforces single-statement extended query protocol).
+- `pg_query`: Execute SELECT queries (single statement, extended query protocol). On read-only connections it runs inside a rolled-back read-only transaction; see [Read-Only Mode](#read-only-mode).
 - `pg_execute_sql`: Execute write SQL statements (INSERT, UPDATE, DELETE, DDL). Blocked in read-only mode.
 - `pg_list_tables`: List tables in a target schema.
 - `pg_describe_table`: Inspect column data types, ordinal position, and nullability.
@@ -136,7 +136,7 @@ LDAP_READ_ONLY=true
 - `pg_list_triggers`: List triggers and action statements in a schema.
 - `pg_table_stats`: Get total size, table size, index size, and estimated row count.
 - `pg_list_constraints`: List primary keys, foreign keys, and check constraints.
-- `pg_explain_query`: Inspect query execution plans with EXPLAIN.
+- `pg_explain_query`: Inspect query execution plans with EXPLAIN. EXPLAIN ANALYZE is refused because it executes the statement.
 - `pg_active_queries`: Retrieve running non-idle queries and durations from `pg_stat_activity`.
 - `pg_list_functions`: List user-defined functions, arguments, and return types.
 - `pg_list_sequences`: List sequence objects in a schema.
@@ -148,7 +148,7 @@ LDAP_READ_ONLY=true
 - `pg_index_usage`: Inspect index scan counts and tuple fetch statistics.
 - `pg_lock_info`: Retrieve active database locks and query durations.
 - `pg_get_top_queries`: Get slow queries from `pg_stat_statements`.
-- `pg_explain_hypothetical_index`: Simulate hypothetical index performance using `hypopg`.
+- `pg_explain_hypothetical_index`: Simulate hypothetical index performance using `hypopg`. EXPLAIN ANALYZE is refused.
 - `pg_database_health`: Run health audit (connections utilization, buffer cache hit ratio, dead rows, replication lag).
 - `pg_sizes_overview`: Breakdown storage sizes for database, tables, and indexes.
 - `pg_unused_indexes`: Identify zero-scan candidate indexes to drop.
@@ -203,7 +203,7 @@ LDAP_READ_ONLY=true
 
 ### MySQL Tools (18)
 
-- `mysql_query`: Execute read-only SELECT/SHOW/EXPLAIN queries.
+- `mysql_query`: Execute SELECT/SHOW/EXPLAIN queries. On read-only connections other statements are refused; see [Read-Only Mode](#read-only-mode).
 - `mysql_execute_sql`: Execute write SQL (INSERT, UPDATE, DELETE, DDL). Blocked in read-only mode.
 - `mysql_list_databases`: List databases on server.
 - `mysql_list_tables`: List tables in database.
@@ -228,7 +228,7 @@ LDAP_READ_ONLY=true
 - `mongo_list_collections`: List collections in database.
 - `mongo_find`: Query documents with filter, projection, sort, limit, and skip.
 - `mongo_distinct`: Get unique field values.
-- `mongo_aggregate`: Execute MongoDB aggregation pipeline.
+- `mongo_aggregate`: Execute MongoDB aggregation pipeline. Pipelines with `$out` or `$merge` write data and are refused on read-only connections.
 - `mongo_count_documents`: Count documents matching filter.
 - `mongo_insert_one`: Insert single document. Blocked in read-only mode.
 - `mongo_insert_many`: Insert array of documents. Blocked in read-only mode.
@@ -254,6 +254,20 @@ LDAP_READ_ONLY=true
 - `ldap_delete`: Delete an entry. Blocked in read-only mode.
 
 ---
+
+## Read-Only Mode
+
+Every connection defaults to `readOnly: true`. On a read-only connection:
+
+- Every write tool (`*_execute_sql`, `*_insert_*`, `*_update_*`, `*_delete_*`, `redis_set`, `ldap_modify`, ...) is refused. These tools carry the MCP annotation `readOnlyHint: false`; all others carry `readOnlyHint: true`.
+- **Postgres**: every pooled session starts with `default_transaction_read_only=on`, and `pg_query` runs inside a `BEGIN READ ONLY ... ROLLBACK` transaction, so a `SET` cannot switch the session back to read-write.
+- **MySQL**: every pooled connection is put in `SESSION TRANSACTION READ ONLY`, the mode is re-applied around each `mysql_query` / `mysql_explain_query` call, and `multipleStatements` is removed from the connection string.
+- **Postgres and MySQL**: `pg_query` and `mysql_query` accept only SELECT, WITH, VALUES, TABLE, SHOW, EXPLAIN (and DESCRIBE in MySQL), and refuse functions whose side effects a read-only transaction does not stop: killing sessions, server file access, `dblink`, session advisory locks, `INTO OUTFILE`, `LOAD_FILE`, `GET_LOCK`.
+- **MongoDB**: `mongo_aggregate` refuses pipelines containing `$out` or `$merge`.
+
+These checks are a second layer of defense. The reliable control is to connect with a database user that only has read privileges; use both for anything that matters.
+
+On a writable connection (`readOnly: false`), `pg_query`, `mysql_query` and `mongo_aggregate` can write, and EXPLAIN ANALYZE is still refused by the explain tools.
 
 ## Multi-Connection YAML Configuration
 
